@@ -5,10 +5,44 @@ import hashlib
 import json
 import random
 from pathlib import Path
-from prepare_upstream_eval import prepare_okvqa
+from tempfile import NamedTemporaryFile
+from prepare_upstream_eval import FINAL_OCR_SHA256, ocr_eval_paths, prepare_okvqa
 
 SOURCE_SHA = 'c9d2bb4c67462e2649be5099a3b790c95ad073fe46243310b79a1d4c8bee75ed'
-SUBSET_SHA = '9a45d9928cbe35d7a89d0dcd099be67e5c244465ace4d8335ad2be6a057496e9'
+
+
+def install_subset(eval_root: Path, rows: list, content: bytes) -> Path:
+    """Verify image availability, then publish the selected annotation atomically."""
+    folder = eval_root / 'ocrvqa'
+    output, images = ocr_eval_paths(eval_root)
+    if output.exists() and output.read_bytes() != content:
+        raise FileExistsError(f'Refusing to overwrite differing file: {output}')
+    images.mkdir(parents=True, exist_ok=True)
+    for name in sorted({r['image'] for r in rows}):
+        source = (folder / 'raw' / 'images' / name).resolve()
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        target = images / name
+        if target.exists():
+            if not target.samefile(source):
+                raise FileExistsError(f'Existing image differs: {target}')
+        else:
+            target.symlink_to(source)
+    if not output.exists():
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=output.parent, delete=False) as stage:
+            staged = Path(stage.name)
+        try:
+            staged.write_bytes(content)
+            # The destination may have been created by another preparation job.
+            try:
+                output.hardlink_to(staged)
+            except FileExistsError:
+                if output.read_bytes() != content:
+                    raise
+        finally:
+            staged.unlink()
+    return output
 
 
 def main():
@@ -37,26 +71,10 @@ def main():
         raise ValueError(f'Unexpected OCRVQA population: {len(candidates)}')
     rows = random.Random(42).sample(candidates, 2000)
     content = ''.join(json.dumps(r, ensure_ascii=False)+'\n' for r in rows).encode()
-    if hashlib.sha256(content).hexdigest() != SUBSET_SHA:
+    if hashlib.sha256(content).hexdigest() != FINAL_OCR_SHA256:
         raise ValueError('OCRVQA subset SHA-256 mismatch')
-    folder = args.eval_root / 'ocrvqa'
-    images = folder / 'sampled_images'
-    images.mkdir(parents=True, exist_ok=True)
-    for name in sorted({r['image'] for r in rows}):
-        source = (folder / 'raw' / 'images' / name).resolve()
-        if not source.is_file():
-            raise FileNotFoundError(source)
-        target = images / name
-        if target.exists():
-            if not target.samefile(source):
-                raise FileExistsError(f'Existing image differs: {target}')
-        else:
-            target.symlink_to(source)
-    output = folder / 'sampled_ocrvqa_test.jsonl'
-    if output.exists() and output.read_bytes() != content:
-        raise FileExistsError(f'Refusing to overwrite differing file: {output}')
-    output.write_bytes(content)
-    print(f'OCRVQA: {len(rows)} samples; sha256={SUBSET_SHA}; output={output}')
+    output = install_subset(args.eval_root, rows, content)
+    print(f'OCRVQA: {len(rows)} samples; sha256={FINAL_OCR_SHA256}; output={output}')
 
 
 if __name__ == '__main__':

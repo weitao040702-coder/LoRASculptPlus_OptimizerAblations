@@ -11,8 +11,13 @@ EVAL_SUCCESS="$EVAL_RESULT_ROOT/.${EVAL_DATASET}.completed"
 EVAL_SPLIT="${EVAL_DATASET#eval_}"
 EVAL_SCORE="$EVAL_RESULT_ROOT/$EVAL_SPLIT/llava-v1.5-7b/result-$EVAL_SPLIT.txt"
 if [[ -s "$EVAL_SUCCESS" && -s "$EVAL_SCORE" ]]; then
-  echo "Verified evaluator previously completed: $EVAL_SUCCESS"
-  exit 0
+  if [[ -z "${eval_input_hash:-}" ]] || grep -qxF "input_sha256=$eval_input_hash" "$EVAL_SUCCESS"; then
+    echo "Verified evaluator previously completed: $EVAL_SUCCESS"
+    exit 0
+  fi
+  # An older OCR result may use another question list. Invalidate its marker
+  # before launching, so interruption cannot certify a partial new result.
+  : > "$EVAL_SUCCESS"
 fi
 # New evaluations serialize on slot zero; paused rank32 retains its old slot.
 exec 8>"$EVAL_PROJECT_ROOT/automation/orbit-paper-seed42/gpu-evaluation.lock"
@@ -21,4 +26,13 @@ flock -x 8
 trap 'exit 143' TERM
 trap 'exit 130' INT
 trap 'exit 129' HUP
-trap 'eval_exit=$?; if [[ "$eval_exit" == 0 && -s "$EVAL_SCORE" ]]; then date -u +%FT%TZ > "$EVAL_SUCCESS"; fi' EXIT
+record_eval_success() {
+  local eval_exit=$?
+  if [[ "$eval_exit" == 0 && -s "$EVAL_SCORE" ]]; then
+    date -u +%FT%TZ > "$EVAL_SUCCESS"
+    if [[ -n "${eval_input_hash:-}" ]]; then
+      echo "input_sha256=$eval_input_hash" >> "$EVAL_SUCCESS"
+    fi
+  fi
+}
+trap record_eval_success EXIT

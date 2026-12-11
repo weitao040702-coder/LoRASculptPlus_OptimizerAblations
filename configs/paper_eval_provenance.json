@@ -1,4 +1,14 @@
 {
+  "okvqa": {
+    "count": 5046,
+    "split": "validation",
+    "source": "https://okvqa.allenai.org/"
+  },
+  "textvqa": {
+    "count": 5000,
+    "split": "validation v0.5.1",
+    "source": "https://textvqa.org/dataset/"
+  },
   "ocrvqa": {
     "verified": true,
     "verification_scope": "paper_protocol_reconstruction",
@@ -19,6 +29,7 @@
     "reason": "Author confirms random 2000 evaluation instances. Reconstructed from official test QA; original author subset IDs unavailable. Published scores are not an exact same-subset comparison."
   },
   "gqa": {
+    "count": 12578,
     "metric": "Accuracy on testdev-balanced",
     "require_official_evaluator": false,
     "source": "Official GQA eval.py, correct=(predicted==gold); LoRASculpt+.pdf section4.1",

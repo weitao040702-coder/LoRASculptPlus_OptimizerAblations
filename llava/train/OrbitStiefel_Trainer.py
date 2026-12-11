@@ -1,4 +1,4 @@
-"""New default method: OrbitSparse + spectral protection + sparse Stiefel LoRA."""
+"""Train OrbitStiefel adapters and export effective factors for PEFT inference."""
 import json
 import os
 from pathlib import Path
@@ -12,9 +12,16 @@ from llava.train.LoRASculptPlusOptimizerTrainer import LoRASculptPlusOptimizerTr
 
 
 class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
+    """Coordinate pruning, regularization and checkpointing for OrbitStiefel.
+
+    The inherited training loop calls the hooks below. With replicated DDP,
+    rank zero selects the pruning coordinates and shares them with every rank.
+    """
+
     optimizer_label = 'AdamW + QR Stiefel directions + learned spectral scales'
 
     def __init__(self, *args, **kwargs):
+        """Validate the training backend and initialize the pruning report history."""
         super().__init__(*args, **kwargs)
         if self.args.deepspeed or self.args.fsdp:
             raise ValueError('OrbitStiefel supports replicated DDP, not DeepSpeed/FSDP')
@@ -23,6 +30,7 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
         self._orbit_reports = []
 
     def create_optimizer(self):
+        """Create AdamW groups with separate language and connector learning rates."""
         import torch
         if self.optimizer is None:
             groups = []
@@ -37,6 +45,7 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
         return self.optimizer
 
     def _initialize_srr_masks(self, model):
+        """At warmup completion, prune once and synchronize changed adapter state."""
         import torch
         dist = torch.distributed
         distributed = dist.is_available() and dist.is_initialized()
@@ -84,12 +93,15 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
     # Masks live in model buffers and enter QR before the forward computation.
     # Their gradients are explicitly masked below; no legacy SRR hooks are used.
     def _apply_srr_masks(self, model):
+        """Leave forward masking to the generator parameterization."""
         pass
 
     def _register_srr_gradient_hooks(self, model):
+        """Defer gradient masking to the explicit post-backward hook."""
         pass
 
     def _mask_srr_gradients(self, model):
+        """Zero gradients outside each generator's retained support."""
         for _, layer in layers(self.model):
             for key in ['A', 'B']:
                 p = getattr(layer, 'lora_' + key)['default'].weight
@@ -97,6 +109,7 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
                     p.grad.mul_(getattr(layer, 'lora_mask_' + key))
 
     def compute_custom_regularizers(self, model):
+        """Supply subspace protection to the loss and record connector L1 for logging."""
         protected, connector_l1, zero = regularizers(self.model)
         self._orbit_connector_l1 = float(connector_l1.detach())
         # Connector L1 is optimized by post-step proximal shrinkage, not also
@@ -104,6 +117,7 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
         return protected, zero, zero
 
     def _post_optimizer_step(self, model):
+        """Restore generator support, shrink connector scales and log their activity."""
         stats = post_step(self.model, self.optimizer, self.args.mm_projector_lr)
         if not self.is_world_process_zero():
             return
@@ -113,6 +127,7 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
                              new_method_stats=stats)
 
     def _save(self, output_dir=None, state_dict=None):
+        """On rank zero, export inference factors and save resumable method tensors."""
         if not self.is_world_process_zero():
             return
         output_dir = output_dir or self.args.output_dir
@@ -132,6 +147,7 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
         torch.save({}, os.path.join(output_dir, 'non_lora_trainables.bin'))
 
     def _load_rng_state(self, checkpoint):
+        """Allow the NumPy types used in older Transformers RNG checkpoints."""
         # Transformers 4.37 RNG files include NumPy arrays. PyTorch >=2.6
         # defaults to weights_only=True; allow only their required NumPy types.
         import torch
@@ -144,12 +160,14 @@ class OrbitStiefelLoRASculptPlus(LoRASculptPlusOptimizerTrainer):
         return super()._load_rng_state(checkpoint)
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None):
+        """Restore method tensors and the pruning history if one was saved."""
         load_training_state(self.model, resume_from_checkpoint)
         report = Path(resume_from_checkpoint) / 'orbit_pruning_report.json'
         if report.exists():
             self._orbit_reports = json.loads(report.read_text())
 
     def _load_srr_masks(self, resume_from_checkpoint):
+        """Restore masks from method state on the inherited loop's resume path."""
         # The legacy inner loop may call checkpoint loading on a second path.
         if resume_from_checkpoint:
             load_training_state(self.model, resume_from_checkpoint)

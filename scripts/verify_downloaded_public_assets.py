@@ -1,14 +1,9 @@
 """Prepare public assets and check original protocol fingerprints, without training."""
-import hashlib,importlib.util,json,random,shutil,subprocess
+import hashlib,importlib.util,json,os,random,subprocess,sys
 from pathlib import Path
+from prepare_upstream_eval import normalize_question_paths
 ROOT=Path(__file__).resolve().parents[1]; E=ROOT/'assets/data/eval'
-# LLaVA's archive sometimes includes its own eval/ directory.
-for name in ['gqa','textvqa']:
- for filename in (['llava_gqa_testdev_balanced.jsonl'] if name=='gqa' else ['llava_textvqa_val_v051_ocr.jsonl']):
-  target=E/name/filename
-  if not target.exists():
-   sources=list(E.rglob(filename))
-   if sources:target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(sources[0],target)
+normalize_question_paths(E)
 I=ROOT/'assets/data/iconqa'; expected=I/'raw/data/iconqa_data'
 sources=list((I/'raw').rglob('pid_splits.json'))
 if sources:
@@ -18,7 +13,7 @@ if sources:
  records=random.Random(0).sample(records,10000)
  (I/'iconqa_txt-train-10000k-seed0.json').write_text(json.dumps(records,ensure_ascii=False,indent=2))
  print('ICONQA_SOURCE_ROOT',source,flush=True)
-subprocess.run(['python3',str(ROOT/'scripts/prepare_upstream_eval.py'),'--eval-root',str(E)],check=False)
+preparation=subprocess.run([sys.executable,str(ROOT/'scripts/prepare_upstream_eval.py'),'--eval-root',str(E)])
 checks={
 'assets/data/iconqa/iconqa_txt-train-10000k-seed0.json':'89ba123884d07eef2c977d4c4b27a053e4f2f0b91c1a69c15c355919f2599fe1',
 'assets/data/eval/okvqa/okvqa_val.jsonl':'daa1e91a0934a0f7ef4f6aa5790c93a26b8868e4eead987e1012abed9def53e7',
@@ -29,6 +24,11 @@ report={}
 for path,wanted in checks.items():
  p=ROOT/path;actual=hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
  report[path]={'expected_sha256':wanted,'actual_sha256':actual,'matches':actual==wanted};print(path,report[path],flush=True)
-validation=subprocess.run(['python3',str(ROOT/'scripts/verify_upstream_eval.py'),'--eval-root',str(E)])
+fingerprints_ok=all(check['matches'] for check in report.values())
+validation=subprocess.run([sys.executable,str(ROOT/'scripts/verify_upstream_eval.py'),'--eval-root',str(E)],
+                          env={**os.environ, 'LORASCULPT_FINAL_OCR':'0'})
+report['preparation_exit_code']=preparation.returncode
 report['image_annotation_check_exit_code']=validation.returncode
 (ROOT/'logs/public-assets/validation.json').write_text(json.dumps(report,indent=2))
+if preparation.returncode or validation.returncode or not fingerprints_ok:
+ raise SystemExit('Legacy data verification failed. See logs/public-assets/validation.json')

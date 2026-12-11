@@ -23,6 +23,7 @@ DEFAULTS = dict(warmup_steps=100, keep_ratio=0.1, orbit_iterations=10,
 
 
 def qr_frame(x):
+    """Compute a thin FP32 QR decomposition with nonnegative diagonal in R."""
     # QR backward needs full column rank; sparse candidates are checked below.
     with torch.autocast(device_type=x.device.type, enabled=False):
         q, r = torch.linalg.qr(x.float(), mode='reduced')
@@ -31,6 +32,7 @@ def qr_frame(x):
 
 
 def topk_mask(x, ratio):
+    """Mark the largest absolute entries, breaking ties by flattened index."""
     if not 0 < ratio <= 1:
         raise ValueError('keep_ratio must be in (0, 1]')
     k = max(1, int(x.numel() * ratio))
@@ -42,6 +44,7 @@ def topk_mask(x, ratio):
 
 
 def product_error(b, a, sb, sa):
+    """Compute the squared Frobenius distance between b @ a and sb @ sa."""
     # FP64 small Gram contraction avoids cancellation in candidate ranking.
     b, a, sb, sa = [x.double() for x in (b, a, sb, sa)]
     value = ((sb.T @ sb) * (sa @ sa.T).T).sum()
@@ -51,6 +54,7 @@ def product_error(b, a, sb, sa):
 
 
 def balanced_factors(b, a):
+    """Refactor b @ a so each factor carries a square root of its singular values."""
     qb, rb = qr_frame(b)
     qa, ra = qr_frame(a.T)
     u, s, vh = torch.linalg.svd(rb @ ra.T, full_matrices=False)
@@ -58,6 +62,7 @@ def balanced_factors(b, a):
 
 
 def full_rank(x):
+    """Test whether the smallest singular value exceeds the relative cutoff."""
     singular = torch.linalg.svdvals(x.float())
     return bool(singular[-1] > singular[0].clamp_min(1e-30) * 1e-6)
 
@@ -81,6 +86,7 @@ def orbit_prune(b, a, ratio, iterations, seed=42):
     candidates = []
 
     def consider(x, y, label):
+        """Prune both factors, record their error and track the best admissible pair."""
         nonlocal best
         mb, ma = topk_mask(x, ratio), topk_mask(y, ratio)
         sb, sa = x * mb, y * ma
@@ -136,17 +142,20 @@ def principal_bases(weight, rank, seed=42):
 
 
 def directions(layer):
+    """Return output and input frames with orthonormal columns for one layer."""
     qb, _ = qr_frame(layer.lora_B['default'].weight * layer.lora_mask_B)
     qa, _ = qr_frame((layer.lora_A['default'].weight * layer.lora_mask_A).T)
     return qb @ layer.lora_rotation_B.float(), qa @ layer.lora_rotation_A.float()
 
 
 def effective_factors(layer):
+    """Return dense B and A with the learned signed scales absorbed into B."""
     qb, qa = directions(layer)
     return qb * layer.lora_spectral_scale.float(), qa.T
 
 
 def _forward(layer, x):
+    """Add the scaled low-rank update to the frozen base linear transformation."""
     if getattr(layer, 'disable_adapters', False) or getattr(layer, 'merged', False):
         raise RuntimeError('Use exported standard adapter for merging/disabled-adapter inference')
     if getattr(layer, 'active_adapter', 'default') != 'default':
@@ -161,16 +170,23 @@ def _forward(layer, x):
 
 
 def _reject_training_merge(layer, *args, **kwargs):
+    """Guard against merging the stored generators as if they were PEFT factors."""
     raise RuntimeError('Export a standard adapter before merge; raw generators are not effective A/B')
 
 
 def layers(model):
+    """Yield names and modules for layers carrying OrbitStiefel spectral scales."""
     for name, layer in model.named_modules():
         if hasattr(layer, 'lora_spectral_scale'):
             yield name, layer
 
 
 def install(model, config=None):
+    """Configure fresh zero-B PEFT layers in place and return the model.
+
+    Initialize orthogonal frames with zero spectral scales to preserve the base
+    prediction. Cache protected subspaces for language attention Q/K/V weights.
+    """
     if config and set(config) - set(DEFAULTS):
         raise ValueError('Unknown method configuration keys')
     config = {**DEFAULTS, **(config or {})}
@@ -219,6 +235,11 @@ def install(model, config=None):
 
 @torch.no_grad()
 def initialize_orbit(model, optimizer, step):
+    """Select fixed language-generator supports once warmup has elapsed.
+
+    Return one candidate-selection report per newly pruned layer. Replace its
+    generators, rotations and scales together and clear their optimizer state.
+    """
     config = model.orbit_stiefel_config
     if step < config['warmup_steps']:
         return []
@@ -258,6 +279,11 @@ def initialize_orbit(model, optimizer, step):
 
 
 def regularizers(model):
+    """Return weighted subspace protection, connector L1 and a scalar zero.
+
+    The trainer differentiates the protection term. It logs the connector
+    penalty and applies its proximal update in post_step.
+    """
     config = model.orbit_stiefel_config
     protection = []; sparse = []
     for _, layer in layers(model):
@@ -318,6 +344,7 @@ def exported_state(model):
 
 
 def save_training_state(model, directory):
+    """Save adapter training tensors and the method settings needed to reload them."""
     directory = Path(directory); directory.mkdir(parents=True, exist_ok=True)
     state = {k: v.detach().cpu() for k, v in model.state_dict().items() if 'lora_' in k}
     torch.save(state, directory / STATE_NAME)
@@ -325,6 +352,7 @@ def save_training_state(model, directory):
 
 
 def load_training_state(model, directory):
+    """Restore saved adapter tensors into a model with matching keys and settings."""
     directory = Path(directory)
     config = json.loads((directory / CONFIG_NAME).read_text())
     if config != model.orbit_stiefel_config:

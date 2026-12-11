@@ -5,9 +5,37 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
+import shutil
 from pathlib import Path
+
+
+FINAL_OCR_SHA256 = '9a45d9928cbe35d7a89d0dcd099be67e5c244465ace4d8335ad2be6a057496e9'
+
+
+def normalize_question_paths(root: Path) -> None:
+    """Copy GQA and TextVQA question lists out of nested archive directories."""
+    for dataset, filename in (
+        ("gqa", "llava_gqa_testdev_balanced.jsonl"),
+        ("textvqa", "llava_textvqa_val_v051_ocr.jsonl"),
+    ):
+        target = root / dataset / filename
+        if not target.is_file():
+            source = next(iter(sorted(root.rglob(filename))), None)
+            if source is None:
+                raise FileNotFoundError(f"Missing {filename} under {root}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+
+
+def ocr_eval_paths(root: Path) -> tuple[Path, Path]:
+    """Return matching OCR-VQA annotation and image locations for this evaluation."""
+    folder = root / "ocrvqa"
+    if os.environ.get("LORASCULPT_FINAL_OCR") == "1":
+        return folder / "seed42-2000/sampled_ocrvqa_test.jsonl", folder / "raw/images"
+    return folder / "sampled_ocrvqa_test.jsonl", folder / "sampled_images"
 
 
 def load_ocrvqa_parquet(download_root: Path):

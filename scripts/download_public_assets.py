@@ -1,12 +1,18 @@
 """Download public models and raw datasets with resumable curl transfers."""
+import argparse
 import concurrent.futures as cf
-import json, subprocess, time
+import json, subprocess, sys
 from pathlib import Path
+if __package__:
+ from .prepare_upstream_eval import normalize_question_paths
+else:
+ from prepare_upstream_eval import normalize_question_paths
 ROOT=Path(__file__).resolve().parents[1]
-LOG=ROOT/'logs/public-assets'; LOG.mkdir(parents=True,exist_ok=True)
+LOG=ROOT/'logs/public-assets'
 BASE='https://hf-mirror.com'
 
 def fetch(url,out):
+ """Resume a file transfer and mark it reusable after curl succeeds."""
  out=ROOT/out;out.parent.mkdir(parents=True,exist_ok=True)
  marker=out.with_name(out.name+'.complete')
  if marker.exists() and out.exists():return
@@ -17,6 +23,7 @@ def fetch(url,out):
  print('DOWNLOADED',out.relative_to(ROOT),out.stat().st_size,flush=True)
 
 def model(repo,folder):
+ """Download the selected model files from a single resolved model revision."""
  result=subprocess.run(['curl','-fsSL','--retry','3','--max-time','60',BASE+'/api/models/'+repo],capture_output=True,check=True)
  info=json.loads(result.stdout)
  (LOG/(folder+'-revision.json')).write_text(json.dumps(info,indent=2))
@@ -40,6 +47,7 @@ JOBS=[
 ('https://hf-mirror.com/datasets/Xiaodong/LLaVA-1.5-Eval/resolve/main/eval.zip','llava-eval.zip')]
 
 def data(url,name):
+ """Fetch and integrity-test a dataset archive before extracting its contents."""
  if name=='iconqa_data.zip' and not (ROOT/D/(name+'.complete')).exists():
   subprocess.run(['python3','-u',str(ROOT/'scripts/download_iconqa_ranges.py')],check=True)
  else:
@@ -56,6 +64,12 @@ def data(url,name):
  print('READY',name,flush=True)
 
 def main():
+ """Download the shared assets, then prepare the selected protocol's inputs."""
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument('--protocol', choices=('legacy', 'final'), default='legacy',
+                     help='final leaves OCR-VQA subset selection to prepare_milestone_eval.py')
+ args = parser.parse_args()
+ LOG.mkdir(parents=True, exist_ok=True)
  tasks=[];errors=[]
  with cf.ThreadPoolExecutor(max_workers=6) as pool:
   tasks += [pool.submit(model,*m) for m in [('liuhaotian/llava-v1.5-7b','llava-v1.5-7b'),('openai/clip-vit-large-patch14-336','clip-vit-large-patch14-336')]]
@@ -65,5 +79,10 @@ def main():
    except Exception as e:errors.append(str(e));print('FAILED',str(e),flush=True)
  (LOG/'status.json').write_text(json.dumps({'finished':True,'errors':errors},indent=2))
  print('ALL_DOWNLOAD_TASKS_FINISHED',len(errors),'errors',flush=True)
- subprocess.run(['python3',str(ROOT/'scripts/verify_downloaded_public_assets.py')],check=False)
+ if errors:
+  raise SystemExit('Asset downloads failed. See logs/public-assets/status.json')
+ if args.protocol == 'final':
+  normalize_question_paths(ROOT / 'assets/data/eval')
+ else:
+  subprocess.run([sys.executable,str(ROOT/'scripts/verify_downloaded_public_assets.py')],check=True)
 if __name__=='__main__':main()
